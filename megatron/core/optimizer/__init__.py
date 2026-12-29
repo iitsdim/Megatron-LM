@@ -1,3 +1,4 @@
+import os
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 import copy
 import logging
@@ -548,6 +549,9 @@ def _get_megatron_optimizer_based_on_param_groups(
             if config.optimizer == 'adam':
                 gpu_optimizer_cls = Adam
                 cpu_optimizer_cls = CPUAdam
+                if os.environ.get("CPU_MOMENTS_BF16") == "1":
+                    from megatron.core.optimizer.cpu_offloading.bf16_moments_adamw import Bf16MomentsAdamW
+                    cpu_optimizer_cls = Bf16MomentsAdamW
                 optimizer_defaults = dict(
                     lr=config.lr,
                     weight_decay=config.weight_decay,
@@ -570,7 +574,7 @@ def _get_megatron_optimizer_based_on_param_groups(
                 overlap_cpu_optimizer_d2h_h2d=config.overlap_cpu_optimizer_d2h_h2d,
                 pin_cpu_grads=config.pin_cpu_grads,
                 pin_cpu_params=config.pin_cpu_params,
-                param_update_in_fp32=True,
+                param_update_in_fp32=(os.environ.get("PARAM_UPDATE_IN_FP32", "1") != "0"),
                 **optimizer_defaults,
             )
             init_state_fn = None

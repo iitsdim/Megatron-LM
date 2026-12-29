@@ -3,6 +3,7 @@ from collections import defaultdict
 from typing import Dict
 
 import torch
+import os
 
 
 def _param_generator(cpu_optimizer):
@@ -74,6 +75,10 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.pin_cpu_grads = pin_cpu_grads
         self.pin_cpu_params = pin_cpu_params
         self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
+        self.grad_staging_chunked = os.environ.get("GRAD_STAGING_CHUNKED") == "1"
+        self.grad_staging_chunk_numel = int(os.environ.get("GRAD_STAGING_CHUNK_NUMEL", "1700000000"))
+        self.grad_staging_persist = os.environ.get("GRAD_STAGING_PERSIST") == "1"
+        self._staging_arena = None
         self.param_update_in_fp32 = param_update_in_fp32
         self.sub_optimizer_kwargs = kwargs
 
@@ -113,6 +118,71 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
 
                 self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
             self._cpu_optimizer_map_data_event[optimizer] = self._d2h_stream.record_event()
+
+    def _build_chunked_cpu_optimizers(self):
+        """Split CPU params into chunks of ~grad_staging_chunk_numel; one optimizer per chunk."""
+        optimizers = []
+        threshold = self.grad_staging_chunk_numel
+        for group in self.cpu_param_groups:
+            hyper = {k: v for k, v in group.items() if k != "params"}
+            chunk, chunk_numel = [], 0
+            for p in group["params"]:
+                n = p.numel()
+                if chunk and chunk_numel + n > threshold:
+                    optimizers.append(self.cpu_optimizer_cls([dict(hyper, params=chunk)]))
+                    chunk, chunk_numel = [], 0
+                chunk.append(p)
+                chunk_numel += n
+            if chunk:
+                optimizers.append(self.cpu_optimizer_cls([dict(hyper, params=chunk)]))
+        return optimizers
+
+    def _stage_one_optimizer_grads(self, optimizer):
+        for param in _param_generator(optimizer):
+            gpu_param = self.cpu_copys_map_gpu_param[param]
+            grad = getattr(gpu_param, "decoupled_grad", gpu_param.grad)
+            if grad is None:
+                param.requires_grad = False
+                continue
+            param.requires_grad = False
+            if param not in self.cpu_copy_map_grad:
+                self.cpu_copy_map_grad[param] = torch.empty(
+                    param.shape, dtype=param.dtype, pin_memory=self.pin_cpu_grads, device="cpu"
+                )
+                param.grad = self.cpu_copy_map_grad[param]
+            if self.grad_staging_persist:
+                param.grad = self.cpu_copy_map_grad[param]
+            self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
+
+    def _build_staging_arena(self):
+        """One host buffer sized to the largest chunk, sliced per param, reused by every chunk.
+
+        Chunks are staged, stepped and released one at a time, so a single arena covers the whole
+        step: the staging volume stays at one chunk while the per-step allocation count drops to 0.
+        """
+        if self._staging_arena is not None:
+            return
+        plan, peak, dtype = [], 0, None
+        for optimizer in self.cpu_optimizers:
+            offset, entries = 0, []
+            for param in _param_generator(optimizer):
+                if dtype is None:
+                    dtype = param.dtype
+                entries.append((param, offset, param.numel()))
+                offset += param.numel()
+            plan.append(entries)
+            peak = max(peak, offset)
+        self._staging_arena = torch.empty(peak, dtype=dtype, device="cpu")
+        for entries in plan:
+            for param, offset, numel in entries:
+                self.cpu_copy_map_grad[param] = \
+                    self._staging_arena.narrow(0, offset, numel).view(param.shape)
+
+    def _free_optimizer_grads(self, optimizer):
+        for param in _param_generator(optimizer):
+            if not self.grad_staging_persist and param in self.cpu_copy_map_grad:
+                del self.cpu_copy_map_grad[param]
+            param.grad = None
 
     def _register_param_copy_back_gpu_hook(self):
         def param_copy_back_gpu_hook_closure():
@@ -159,6 +229,21 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         # the lr, wd, etc. are up-to-date.
         self._sync_hdo_param_groups_to_sub_optimizers()
 
+        if self.grad_staging_chunked:
+            if self.grad_staging_persist:
+                self._build_staging_arena()
+            if self.gpu_optimizer:
+                self.gpu_optimizer.step(closure)
+            for cpu_optimizer in self.cpu_optimizers:
+                self._d2h_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(self._d2h_stream):
+                    self._stage_one_optimizer_grads(cpu_optimizer)
+                self._d2h_stream.record_event().synchronize()
+                cpu_optimizer.step(closure)
+                self._free_optimizer_grads(cpu_optimizer)
+            self._sync_sub_optimizers_state_to_hdo()
+            return
+
         self._d2h_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._d2h_stream):
             self._set_sub_optimizer_grads()
@@ -201,7 +286,9 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.fp32_param_to_orig_param = {v: k for k, v in self.param_to_fp32_param.items()}
 
         self.cpu_optimizers = []
-        if self.overlap_cpu_optimizer_d2h_h2d:
+        if self.grad_staging_chunked:
+            self.cpu_optimizers = self._build_chunked_cpu_optimizers()
+        elif self.overlap_cpu_optimizer_d2h_h2d:
             self.cpu_optimizers = self.build_cpu_optimizer_list(
                 self.cpu_optimizer_cls, self.cpu_param_groups
             )

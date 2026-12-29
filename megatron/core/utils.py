@@ -488,7 +488,7 @@ def is_flashinfer_min_version(version, check_equality=True):
     return flashinfer_version > PkgVersion(version)
 
 
-_VALID_DSA_KERNEL_BACKENDS = ("none", "tilelang", "cudnn")
+_VALID_DSA_KERNEL_BACKENDS = ("none", "tilelang", "cudnn", "cann")
 
 
 def _missing_tilelang_dsa_kernel_dependencies() -> List[str]:
@@ -528,7 +528,12 @@ def _validate_dsa_kernel_backend_dependencies(dsa_kernel_backend: str) -> None:
         )
     if dsa_kernel_backend == "none":
         return
-    if not torch.cuda.is_available():
+    if dsa_kernel_backend == "cann":
+        if not torch.npu.is_available():
+            raise ValueError(
+                "dsa_kernel_backend=cann requires an NPU device, but none is available."
+            )
+    elif not torch.cuda.is_available():
         raise ValueError(
             f"dsa_kernel_backend={dsa_kernel_backend} requires a CUDA device, "
             "but none is available."
@@ -539,6 +544,11 @@ def _validate_dsa_kernel_backend_dependencies(dsa_kernel_backend: str) -> None:
         missing = _missing_tilelang_dsa_kernel_dependencies()
     elif dsa_kernel_backend == "cudnn":
         missing = _missing_cudnn_dsa_kernel_dependencies()
+    elif dsa_kernel_backend == "cann":
+        try:
+            import cann_ops_transformer  # noqa: F401
+        except ImportError:
+            missing = ["cann_ops_transformer (CANN fused DSA kernels)"]
 
     if missing:
         raise ValueError(

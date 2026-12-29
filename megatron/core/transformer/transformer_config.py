@@ -373,7 +373,7 @@ class TransformerConfig(ModelParallelConfig):
     its auxiliary objective uses the original unquantized projections.
     """
 
-    dsa_kernel_backend: Literal["none", "tilelang", "cudnn"] = "none"
+    dsa_kernel_backend: Literal["none", "tilelang", "cudnn", "cann"] = "none"
     """Optional fused DSA/CSA kernel backend. Ordinary DSA falls back for unsupported layouts.
 
     V4.1 uses ``cudnn`` for main sparse attention (BF16, head dimension 512, SM90+)
@@ -4371,9 +4371,9 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "V4.1 MXFP8 indexers require dsa_kernel_backend='cudnn' and fused attention"
             )
-        if self.dsa_kernel_backend not in ("none", "cudnn"):
-            raise ValueError("V4.1 requires dsa_kernel_backend='none' or 'cudnn'")
-        if self.dsa_kernel_backend == "cudnn":
+        if self.dsa_kernel_backend not in ("none", "cudnn", "cann"):
+            raise ValueError("V4.1 requires dsa_kernel_backend='none', 'cudnn' or 'cann'")
+        if self.dsa_kernel_backend in ("cudnn", "cann"):
             if self.params_dtype != torch.bfloat16:
                 raise ValueError("V4.1 fused sparse attention requires BF16 parameters")
             if self.v_head_dim != 512:

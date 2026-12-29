@@ -681,7 +681,7 @@ class CSA2Indexer(MegatronModule):
         self.owns_k = owns_k
         self.use_fused_kernels = getattr(
             config, "dsa_kernel_backend", "none"
-        ) == "cudnn" and use_fused_dsa_kernels(config)
+        ) in ("cudnn", "cann") and use_fused_dsa_kernels(config)
         self.precision = getattr(config, "dsa_indexer_precision", "bf16")
         # Keep every warmed-up geometry alive while its graphs may replay.
         # As in DSv4, only selection scratch/quantization storage persists;
@@ -1029,19 +1029,37 @@ class CSA2Indexer(MegatronModule):
                 precision=self.precision,
             )
         else:
-            indices, _, _, _ = _indexer_topk_core(
-                q,
-                k,
-                weights,
-                topk=width,
-                ratio=self.compress_ratio,
-                use_compact=True,
-                compact_workspace=self._get_compact_indexer_workspace(q, k, topk=width, **kwargs),
-                precision=self.precision,
-                # Native CSA2 also resolves exact ties toward earlier local keys.
-                deterministic=True,
-                **kwargs,
-            )
+            if getattr(self.config, "dsa_kernel_backend", "none") == "cann" and thd_layout is not None:
+                from megatron.core.transformer.experimental_attention_variant.dsa_cann_kernels import cann_indexer_topk
+                cu_q_a = thd_layout.cu_seqlens
+                cu_k_a = compressed_layout.cu_seqlens
+                lens_q = cu_q_a.diff(); lens_k = cu_k_a.diff()
+                tot_q = int(lens_q.sum()); tot_k = int(lens_k.sum())
+                dev = q.device
+                idx_q = thd_layout.cu_seqlens_padded[:-1].repeat_interleave(lens_q) + (
+                    torch.arange(tot_q, device=dev) - cu_q_a[:-1].repeat_interleave(lens_q))
+                idx_k = compressed_layout.cu_seqlens_padded[:-1].repeat_interleave(lens_k) + (
+                    torch.arange(tot_k, device=dev) - cu_k_a[:-1].repeat_interleave(lens_k))
+                ci, _ = cann_indexer_topk(
+                    q.index_select(0, idx_q), k.index_select(0, idx_k),
+                    weights.index_select(0, idx_q), width, self.compress_ratio,
+                    cu_q_a, cu_k_a, int(lens_q.max()), int(lens_k.max()))
+                indices = torch.full((q.shape[0], width), -1, dtype=torch.int32, device=dev)
+                indices.index_copy_(0, idx_q, ci)
+            else:
+                indices, _, _, _ = _indexer_topk_core(
+                    q,
+                    k,
+                    weights,
+                    topk=width,
+                    ratio=self.compress_ratio,
+                    use_compact=True,
+                    compact_workspace=self._get_compact_indexer_workspace(q, k, topk=width, **kwargs),
+                    precision=self.precision,
+                    # Native CSA2 also resolves exact ties toward earlier local keys.
+                    deterministic=True,
+                    **kwargs,
+                )
         if thd_layout is not None:
             sequence_ids = thd_layout.sequence_ids.clamp_min(0)
             starts = inputs.starts.unsqueeze(-1)
@@ -1649,6 +1667,42 @@ class CompressedSparseAttention2(MegatronModule):
         """Reuse V4 attention with shared indices and producer KV storage."""
         is_thd = query.ndim == 3
         halo = local.shape[0] - query.shape[0] if is_thd else 0
+        if (getattr(self.config, "dsa_kernel_backend", "none") == "cann"
+                and is_thd and global_kv is not None and halo == 0):
+            from megatron.core.transformer.experimental_attention_variant.dsa_cann_kernels import cann_sparse_attn
+            layout = state.thd_layout
+            ratio = self.compress_ratio
+            comp = layout.for_compression(ratio)
+            cu_q = layout.cu_seqlens
+            cu_cmp = comp.cu_seqlens
+            resid = (cu_q.diff() - cu_cmp.diff() * ratio).to(torch.int32) if ratio != 1 else None
+            lens_q = cu_q.diff(); lens_cmp = cu_cmp.diff()
+            tot_q = int(lens_q.sum()); tot_cmp = int(lens_cmp.sum())
+            dev = query.device
+            idx_q = layout.cu_seqlens_padded[:-1].repeat_interleave(lens_q) + (
+                torch.arange(tot_q, device=dev) - cu_q[:-1].repeat_interleave(lens_q))
+            idx_cmp = comp.cu_seqlens_padded[:-1].repeat_interleave(lens_cmp) + (
+                torch.arange(tot_cmp, device=dev) - cu_cmp[:-1].repeat_interleave(lens_cmp))
+            q_c = query.index_select(0, idx_q)
+            ori_c = local.index_select(0, idx_q).unsqueeze(1)
+            gkv = state.global_kv_flat if state.global_kv_flat is not None else global_kv
+            gkv = gkv.reshape(-1, gkv.shape[-1])
+            cmp_c = gkv.index_select(0, idx_cmp).unsqueeze(1)
+            seq_ids_c = layout.sequence_ids.index_select(0, idx_q).clamp_min(0)
+            cmp_starts = comp.cu_seqlens_padded[seq_ids_c]
+            tk = topk if topk.ndim == 2 else topk[:, 0, :]
+            tk_c = tk.index_select(0, idx_q)
+            cmp_idx = (tk_c - cmp_starts[:, None]).masked_fill(tk_c < 0, -1)
+            cmp_idx = cmp_idx.unsqueeze(1).to(torch.int32)
+            topk_width = cmp_idx.shape[-1]
+            max_q = int(lens_q.max()); max_cmp = int(lens_cmp.max())
+            out_c = cann_sparse_attn(
+                q_c, ori_c, cmp_c, cmp_idx, self.attn_sink, self.softmax_scale,
+                ratio, self.config.csa_window_size, cu_q, cu_cmp, resid, topk_width,
+                max_q, max_cmp)
+            out = query.new_zeros(query.shape[0], query.shape[1], out_c.shape[-1])
+            out.index_copy_(0, idx_q, out_c)
+            return out.reshape(query.shape[0], -1)
         if global_kv is None:
             padding_mask = None
             if is_thd:
@@ -1770,6 +1824,26 @@ class CompressedSparseAttention2(MegatronModule):
         global_kv, topk, _ = self._shared_global_attention(x, qr, state, **shared_kwargs)
         return self._fused_attention(query, local, window, global_kv, topk, state), None
 
+    def _forward_cann_window(self, query, local, state):
+        """Window-only layer via memory-efficient CANN sliding-window attention."""
+        from megatron.core.transformer.experimental_attention_variant.dsa_cann_kernels import cann_window_attn
+        layout = state.thd_layout
+        cu_q = layout.cu_seqlens
+        lens_q = cu_q.diff()
+        tot_q = int(lens_q.sum())
+        dev = query.device
+        idx_q = layout.cu_seqlens_padded[:-1].repeat_interleave(lens_q) + (
+            torch.arange(tot_q, device=dev) - cu_q[:-1].repeat_interleave(lens_q))
+        q_c = query.index_select(0, idx_q)
+        ori_c = local.index_select(0, idx_q).unsqueeze(1)
+        max_q = int(lens_q.max())
+        out_c = cann_window_attn(
+            q_c, ori_c, self.attn_sink, self.softmax_scale,
+            self.config.csa_window_size, cu_q, max_q)
+        out = query.new_zeros(query.shape[0], query.shape[1], out_c.shape[-1])
+        out.index_copy_(0, idx_q, out_c)
+        return out.reshape(query.shape[0], -1)
+
     def _forward_attention(
         self, query, local, window, x, qr, state, use_indexer_loss, **shared_kwargs
     ):
@@ -1779,6 +1853,13 @@ class CompressedSparseAttention2(MegatronModule):
                 query, local, window, x, qr, state, use_indexer_loss, **shared_kwargs
             )
         if not self.compress_ratio:
+            if getattr(self.config, "dsa_kernel_backend", "none") == "cann":
+                halo = local.shape[0] - query.shape[0] if query.ndim == 3 else 0
+                if query.ndim == 3 and halo == 0 and state.thd_layout is not None:
+                    return self._forward_cann_window(query, local, state), None
+                return self._forward_unfused(
+                    query, local, window, x, qr, state, use_indexer_loss, **shared_kwargs
+                )
             return self._forward_fused_no_indexer(query, local, window, state)
         if not self.is_index_source:
             return self._forward_fused_reuse(query, local, window, x, qr, state, **shared_kwargs)
@@ -1931,7 +2012,7 @@ class CompressedSparseAttention2(MegatronModule):
                 use_indexer_loss,
             )
         else:
-            if is_thd and self.use_fused_kernels and query.is_cuda and seq_len > 0:
+            if is_thd and self.use_fused_kernels and (query.is_cuda or query.is_npu) and seq_len > 0 and (self.compress_ratio or getattr(self.config, "dsa_kernel_backend", "none") != "cann"):
                 # Build the final physical indices after selection. Reuse layers
                 # consume the source's cache without constructing a window matrix.
                 indices = None

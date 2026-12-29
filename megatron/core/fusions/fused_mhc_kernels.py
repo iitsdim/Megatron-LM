@@ -3112,9 +3112,55 @@ class FusedHPostBDA(torch.autograd.Function):
         return _torch_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
 
 
+
+# --- NPU backend (torch_npu.npu_mhc_*), wired for Ascend use_fused_mhc ---
+try:
+    import torch_npu as _torch_npu
+    def _mhc_npu_available(t):
+        return hasattr(t, "device") and t.device.type == "npu"
+except ImportError:
+    _torch_npu = None
+    def _mhc_npu_available(t):
+        return False
+
+
+def _npu_sinkhorn(input_logits, num_iterations, eps):
+    return _torch_npu.npu_mhc_sinkhorn(input_logits, eps=eps, num_iters=num_iterations, out_flag=1)[0]
+
+
+def _npu_h_post_bda(h_res, original_residual, h_post, x):
+    # npu_mhc_post requires hRes/hPost FP32; the fork casts mappings to activation dtype.
+    return _torch_npu.npu_mhc_post(original_residual, h_res.float(), x, h_post.float())
+
+
+_MHC_NPU_LOGGED = False
+
+
+def _npu_proj_rms_compute_h(x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps):
+    global _MHC_NPU_LOGGED
+    if not _MHC_NPU_LOGGED:
+        _MHC_NPU_LOGGED = True
+        print("[mHC-NPU] torch_npu.npu_mhc_* fused path ACTIVE (pre/post/sinkhorn)", flush=True)
+    T = x.shape[0]
+    D = weight.shape[1] // n
+    x3 = x.reshape(T, n, D)
+    if x3.dtype not in (torch.bfloat16, torch.float16):
+        x3 = x3.to(torch.bfloat16)
+    alpha = torch.stack([alpha_pre.reshape(-1)[0], alpha_post.reshape(-1)[0], alpha_res.reshape(-1)[0]])
+    hin, hpost, hres, invrms, hmix, hpre = _torch_npu.npu_mhc_pre(
+        x3, weight, alpha, bias, gamma=None, norm_eps=eps, hc_eps=compute_h_eps,
+        out_flag=1, inner_precise=0)
+    # Single-pass mHC contracts with the previous mix, so Hin is unused. Keep a
+    # zero-weight edge to Hin so npu_mhc_pre_backward gets a non-empty grad_h_in.
+    hpre = hpre + hin.float().sum() * 0.0
+    return hpre, hpost, hres, invrms
+
+
 def fused_sinkhorn(input_logits: Tensor, num_iterations: int, eps: float = 1e-6) -> Tensor:
     """Project logits to a doubly stochastic matrix using Triton, cuTile, then torch."""
     _raise_mhc_backend_validation_error()
+    if _mhc_npu_available(input_logits) and input_logits.numel():
+        return _npu_sinkhorn(input_logits, num_iterations, eps)
     if not input_logits.is_cuda or input_logits.numel() == 0:
         return native_sinkhorn(input_logits, num_iterations, eps)
     triton_sinkhorn = _get_triton_sinkhorn()
@@ -3148,6 +3194,8 @@ def fused_h_post_bda(
 ) -> Tensor:
     """Fused H_res.T @ residual + H_post * (x + bias)."""
     _raise_mhc_backend_validation_error()
+    if _mhc_npu_available(x) and x.numel() and bias is None:
+        return _npu_h_post_bda(h_res, original_residual, h_post, x)
     if x.is_cuda and x.numel() and (_TRITON_AVAILABLE or is_cutile_available()):
         return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias)
     return native_h_post_bda(h_res, original_residual, h_post, x, bias)
@@ -3173,6 +3221,9 @@ def fused_proj_rms_compute_h(
     RMS and epsilon is added after the square root, preserving legacy mHC.
     """
     _raise_mhc_backend_validation_error()
+    if _mhc_npu_available(x) and x.numel():
+        return _npu_proj_rms_compute_h(
+            x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps)
     if x.is_cuda and x.numel() and is_cutile_available():
         return CutileProjRmsComputeH.apply(
             x,

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 _BACKEND_MODULE_NAME_BY_BACKEND = {
     "tilelang": "megatron.core.transformer.experimental_attention_variant.dsa_tilelang_kernels",
     "cudnn": "megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels",
+    "cann": "megatron.core.transformer.experimental_attention_variant.dsa_cann_kernels",
 }
 _BACKEND: Optional[ModuleType] = None
 _BACKEND_SELECTION: Optional[str] = None
@@ -31,7 +32,7 @@ def _get_dsa_kernel_backend(config: TransformerConfig) -> str:
     """Return the configured DSA kernel backend."""
     backend = config.dsa_kernel_backend
     if backend != "none" and backend not in _BACKEND_MODULE_NAME_BY_BACKEND:
-        raise ValueError("dsa_kernel_backend must be one of: none, tilelang, cudnn")
+        raise ValueError("dsa_kernel_backend must be one of: none, tilelang, cudnn, cann")
     return backend
 
 
